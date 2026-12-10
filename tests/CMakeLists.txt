@@ -105,6 +105,14 @@ target_link_libraries(test_qsa_prefill PRIVATE
   CUDA::cudart)
 add_test(NAME qsa_prefill COMMAND test_qsa_prefill)
 
+add_executable(test_vision_determinism test_vision_determinism.cu)
+qwengine_internal_includes(test_vision_determinism)
+target_link_libraries(test_vision_determinism PRIVATE
+  qwengine_kernels_vision
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME vision_determinism COMMAND test_vision_determinism)
+
 add_executable(test_spec_tree_gpu test_spec_tree_gpu.cu)
 qwengine_internal_includes(test_spec_tree_gpu)
 target_link_libraries(test_spec_tree_gpu PRIVATE

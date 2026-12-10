@@ -150,6 +150,7 @@ public:
     [[nodiscard]] bool spec_tree_enabled() const noexcept {
         return spec_tree_mode_ != kernels::SpecTreeMode::Off;
     }
+    void set_tp2_debug_hash(bool enabled) noexcept { tp2_debug_hash_ = enabled; }
     [[nodiscard]] std::span<const int32_t> peek_slot_drafts(int32_t active_slot) const noexcept;
     [[nodiscard]] int32_t local_vocab_size() const noexcept { return dims::kVocab / rt_.tp_size(); }
     [[nodiscard]] int32_t local_vocab_offset() const noexcept {
@@ -173,6 +174,14 @@ private:
         std::array<int32_t, kernels::kDflashMaxSupplement> ids{};
         int32_t count     = 0;
         int32_t write_pos = 0;
+    };
+
+    struct SyncedSlotPlan {
+        uint8_t use_lookup       = 0;
+        uint8_t lookup_confident = 0;
+        uint8_t avail_drafts     = 0;
+        uint8_t draft_kind       = 0;
+        int32_t drafts[kernels::kDflashDraftSlots]{};
     };
 
     struct PendingTail {
@@ -200,7 +209,7 @@ private:
                            int32_t loop_depth, cudaStream_t s);
     void enqueue_tree_step(int32_t M_bucket, bool dflash_en, cudaStream_t s);
     void execute_bucket(const std::vector<const BatchDecodeEntry*>& group,
-                        const std::vector<uint8_t>& use_lookup, int32_t T_bucket,
+                        const std::vector<SyncedSlotPlan>& slot_plans, int32_t T_bucket,
                         const std::vector<std::size_t>& orig_indices,
                         const ResolvedLoopParameters& loop_cfg,
                         std::vector<BatchDecodeOutput>& outputs, bool defer_tail,
@@ -221,6 +230,8 @@ private:
     int32_t bg_fold_ctas_b1_    = 24;
     int32_t bg_fold_ctas_batch_ = 0;
     int32_t eos_token_          = dims::kEosToken;
+    bool tp2_debug_hash_        = false;
+    std::uint64_t dbg_step_seq_ = 0;
 
     cudaEvent_t verify_done_ = nullptr;
     cudaEvent_t tail_done_   = nullptr;
@@ -230,6 +241,7 @@ private:
     MappedHostBuffer host_;
     DeviceBuffer logit_masks_dev_;
     std::unique_ptr<PinnedHostBuffer> logit_masks_stage_;
+    std::unique_ptr<PinnedHostBuffer> tp2_dists_stage_;
     std::size_t local_mask_words_ = 0;
     BatchStepInDev* in_dev_                            = nullptr;
     BatchStepOutDev* out_dev_                          = nullptr;

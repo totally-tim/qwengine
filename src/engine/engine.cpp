@@ -366,6 +366,57 @@ VisionChunkSideband deserialize_vision_sideband(std::span<const std::uint8_t> by
 }
 
 constexpr std::size_t kMaxControlFrameBytes = 256ULL << 20;
+constexpr std::uint32_t kTp2HelloMagic      = 0x54503248u;  // "TP2H"
+constexpr std::uint32_t kTp2PrefillMagic    = 0x54503250u;  // "TP2P"
+
+struct Tp2SessionHello {
+    std::uint32_t magic       = kTp2HelloMagic;
+    std::uint8_t debug_hash   = 0;
+    std::uint8_t has_dflash   = 0;
+    std::uint8_t pad[2]{};
+    std::int32_t max_running  = 0;
+    std::int32_t max_context  = 0;
+};
+static_assert(sizeof(Tp2SessionHello) == 16);
+
+bool tp2_debug_hash_env() noexcept {
+    const char* v = std::getenv("QWENGINE_TP2_DEBUG_HASH");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+
+std::uint64_t tp2_fnv1a64(const void* data, std::size_t bytes,
+                          std::uint64_t seed = 14695981039346656037ULL) noexcept {
+    const auto* p   = static_cast<const std::uint8_t*>(data);
+    std::uint64_t h = seed;
+    for (std::size_t i = 0; i < bytes; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::uint64_t tp2_fnv1a64_dev(const void* dev_ptr, std::size_t bytes, cudaStream_t s) {
+    if (dev_ptr == nullptr || bytes == 0) return 0ull;
+    static thread_local std::vector<std::uint8_t> tmp;
+    tmp.resize(bytes);
+    CUDA_CHECK(cudaMemcpyAsync(tmp.data(), dev_ptr, bytes, cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    return tp2_fnv1a64(tmp.data(), bytes);
+}
+
+struct Tp2PrefillDigest {
+    std::uint32_t magic         = kTp2PrefillMagic;
+    std::uint32_t pad0          = 0;
+    std::uint64_t step_id       = 0;
+    std::int32_t slot           = -1;
+    std::int32_t start_pos      = 0;
+    std::int32_t T              = 0;
+    std::int32_t is_final       = 0;
+    std::int32_t sampled_first  = 0;
+    std::uint64_t h_vision      = 0;
+    std::uint64_t h_X           = 0;
+    std::uint64_t h_drafts      = 0;
+};
 
 void send_control_frame(comm::RdmaTransport* comm, std::span<const std::uint8_t> bytes) {
     const std::uint64_t len = static_cast<std::uint64_t>(bytes.size());
@@ -669,6 +720,7 @@ private:
     std::vector<DeviceBuffer> token_filter_storage_;
     text::PromptLookup lookup_;
     bool batch_lookup_enabled_ = false;
+    bool tp2_debug_hash_       = false;
     std::vector<std::vector<TokenId>> slot_tokens_;
     std::vector<text::PromptLookup> slot_lookup_;
     std::vector<std::vector<TokenId>> ckpt_tokens_;
@@ -980,6 +1032,53 @@ void Engine::Impl::start_runtime() {
         sessions_ = std::make_unique<engine::SessionStore>(snapshot_slots);
     }
 
+    if (multi_mode && rt_->comm() != nullptr && rt_->comm()->is_distributed()) {
+        comm::RdmaTransport* const comm = rt_->comm();
+        if (options.tp_rank == 0) {
+            tp2_debug_hash_ = tp2_debug_hash_env();
+            batch_runner_->set_tp2_debug_hash(tp2_debug_hash_);
+            Tp2SessionHello hello{};
+            hello.debug_hash  = tp2_debug_hash_ ? 1u : 0u;
+            hello.has_dflash  = rt_->has_dflash() ? 1u : 0u;
+            hello.max_running = rt_->state().max_running();
+            hello.max_context = rt_->options().max_context;
+            comm->send_control(&hello, sizeof(hello));
+            std::uint8_t ack = 0u;
+            comm->recv_control(&ack, sizeof(ack));
+            if (ack != 1u) {
+                throw std::runtime_error(
+                    "TP=2 rank 1 rejected session configuration (check matching --max-running, --ctx, and --dflash-dir)");
+            }
+            if (tp2_debug_hash_) {
+                spdlog::info("TP=2 rank-0 negotiated debug hash verification: on");
+            }
+        } else {
+            Tp2SessionHello hello{};
+            comm->recv_control(&hello, sizeof(hello));
+            const bool ok =
+                (hello.magic == kTp2HelloMagic) &&
+                (hello.max_running == rt_->state().max_running()) &&
+                (hello.max_context == rt_->options().max_context) &&
+                ((hello.has_dflash != 0u) == rt_->has_dflash());
+            const std::uint8_t ack = ok ? 1u : 0u;
+            comm->send_control(&ack, sizeof(ack));
+            if (!ok) {
+                throw std::runtime_error(
+                    "TP=2 rank-0/rank-1 session configuration mismatch (r0 max_running=" +
+                    std::to_string(hello.max_running) + " ctx=" + std::to_string(hello.max_context) +
+                    " dflash=" + std::to_string(hello.has_dflash) + " vs r1 max_running=" +
+                    std::to_string(rt_->state().max_running()) + " ctx=" +
+                    std::to_string(rt_->options().max_context) + " dflash=" +
+                    std::to_string(rt_->has_dflash() ? 1 : 0) + ")");
+            }
+            tp2_debug_hash_ = (hello.debug_hash != 0u);
+            batch_runner_->set_tp2_debug_hash(tp2_debug_hash_);
+            if (tp2_debug_hash_) {
+                spdlog::info("TP=2 rank-1 negotiated debug hash verification: on");
+            }
+        }
+    }
+
     const auto& ws = rt_->weights().stats();
     std::lock_guard lock(mu);
     load.architecture         = "qwen4_moe";
@@ -1173,6 +1272,9 @@ double Engine::Impl::execute_step_plan(
         std::vector<std::int32_t> vision_chunk_pos;
         model::VisionChunkInput vci{};
         const model::VisionChunkInput* vci_ptr = nullptr;
+        std::uint64_t dbg_h_vision             = 0ull;
+        const bool debug_hash =
+            tp2_debug_hash_ && (rt_->comm() != nullptr) && rt_->comm()->is_distributed();
         if (vision_sb != nullptr) {
             const std::int32_t T  = static_cast<std::int32_t>(pf.tokens.size());
             const std::int32_t p0 = static_cast<std::int32_t>(pf.start_pos);
@@ -1196,6 +1298,14 @@ double Engine::Impl::execute_step_plan(
                     imgs.push_back(vii);
                 }
                 encoded_vision = rt_->encode_vision(imgs, p0);
+                if (debug_hash && encoded_vision.embeds != nullptr &&
+                    !encoded_vision.token_positions.empty()) {
+                    dbg_h_vision = tp2_fnv1a64_dev(
+                        encoded_vision.embeds,
+                        encoded_vision.token_positions.size() * dims::kHidden *
+                            sizeof(__nv_bfloat16),
+                        s);
+                }
                 if (encoded_vision.embeds != nullptr && !encoded_vision.token_positions.empty()) {
                     const auto* vpos = encoded_vision.token_positions.data();
                     const auto vn    = static_cast<std::int32_t>(encoded_vision.token_positions.size());
@@ -1261,6 +1371,39 @@ double Engine::Impl::execute_step_plan(
             rt_->sync_prefill_near_done();
         } else if (!plan.post_ops.empty()) {
             CUDA_CHECK(cudaStreamSynchronize(s));
+        }
+        if (debug_hash) {
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            Tp2PrefillDigest d{};
+            d.step_id       = plan.step_id;
+            d.slot          = pf.active_slot;
+            d.start_pos     = static_cast<std::int32_t>(pf.start_pos);
+            d.T             = static_cast<std::int32_t>(pf.tokens.size());
+            d.is_final      = pf.is_final_chunk ? 1 : 0;
+            d.sampled_first = pf.is_final_chunk ? sampled_first : 0;
+            d.h_vision      = dbg_h_vision;
+            d.h_X           = tp2_fnv1a64_dev(
+                rt_->ws().X, pf.tokens.size() * dims::kStreamHidden * sizeof(float), s);
+            const auto drafts = batch_runner_->peek_slot_drafts(pf.active_slot);
+            d.h_drafts        = tp2_fnv1a64(drafts.data(), drafts.size() * sizeof(std::int32_t));
+            comm::RdmaTransport* comm = rt_->comm();
+            if (rt_->tp_rank() == 0) {
+                comm->send_control(&d, sizeof(d));
+            } else {
+                Tp2PrefillDigest r0{};
+                comm->recv_control(&r0, sizeof(r0));
+                if (r0.magic != kTp2PrefillMagic || r0.step_id != d.step_id) {
+                    throw std::runtime_error("Engine: TP=2 prefill_chunk digest framing mismatch");
+                }
+                if (r0.h_vision != d.h_vision || r0.h_X != d.h_X ||
+                    r0.sampled_first != d.sampled_first || r0.h_drafts != d.h_drafts) {
+                    spdlog::error(
+                        "[tp2-hash-MISMATCH] prefill_chunk step={} slot={} pos={} T={} final={} "
+                        "vis({:x}/{:x}) X({:x}/{:x}) first({}/{}) drafts({:x}/{:x})",
+                        d.step_id, d.slot, d.start_pos, d.T, d.is_final, r0.h_vision, d.h_vision,
+                        r0.h_X, d.h_X, r0.sampled_first, d.sampled_first, r0.h_drafts, d.h_drafts);
+                }
+            }
         }
     } else if (plan.kind == cache::StepPlan::Kind::PrefillBatch) {
         batch_runner_->finish_pending_tail();
@@ -1379,6 +1522,42 @@ double Engine::Impl::execute_step_plan(
         }
         if (!any_dflash_draft) {
             CUDA_CHECK(cudaStreamSynchronize(s));
+        }
+        if (tp2_debug_hash_ && (rt_->comm() != nullptr) && rt_->comm()->is_distributed()) {
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            Tp2PrefillDigest d{};
+            d.step_id  = plan.step_id;
+            d.slot     = static_cast<std::int32_t>(plan.prefill_batch.size());
+            d.T        = total_batch_tokens;
+            d.h_X      = tp2_fnv1a64_dev(
+                rt_->ws().X,
+                static_cast<std::size_t>(total_batch_tokens) * dims::kStreamHidden * sizeof(float),
+                s);
+            d.h_vision = tp2_fnv1a64(sampled_first.data(),
+                                     sampled_first.size() * sizeof(std::int32_t));
+            std::uint64_t hd = 14695981039346656037ULL;
+            for (const auto& pf : plan.prefill_batch) {
+                const auto drafts = batch_runner_->peek_slot_drafts(pf.active_slot);
+                hd = tp2_fnv1a64(drafts.data(), drafts.size() * sizeof(std::int32_t), hd);
+            }
+            d.h_drafts = hd;
+            comm::RdmaTransport* comm = rt_->comm();
+            if (rt_->tp_rank() == 0) {
+                comm->send_control(&d, sizeof(d));
+            } else {
+                Tp2PrefillDigest r0{};
+                comm->recv_control(&r0, sizeof(r0));
+                if (r0.magic != kTp2PrefillMagic || r0.step_id != d.step_id) {
+                    throw std::runtime_error("Engine: TP=2 prefill_batch digest framing mismatch");
+                }
+                if (r0.h_X != d.h_X || r0.h_vision != d.h_vision || r0.h_drafts != d.h_drafts) {
+                    spdlog::error(
+                        "[tp2-hash-MISMATCH] prefill_batch step={} n={} M={} "
+                        "X({:x}/{:x}) firsts({:x}/{:x}) drafts({:x}/{:x})",
+                        d.step_id, d.slot, d.T, r0.h_X, d.h_X, r0.h_vision, d.h_vision,
+                        r0.h_drafts, d.h_drafts);
+                }
+            }
         }
         if (batch_first_tokens_out != nullptr) {
             *batch_first_tokens_out = std::move(sampled_first);

@@ -113,6 +113,8 @@ __global__ __launch_bounds__(256) void vision_layernorm_kernel(
     }
 
     __shared__ float smem[8];
+    __shared__ float s_mean;
+    __shared__ float s_inv_std;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     sum            = warp_sum(sum);
@@ -121,10 +123,10 @@ __global__ __launch_bounds__(256) void vision_layernorm_kernel(
     if (warp == 0) {
         float s = lane < 8 ? smem[lane] : 0.0f;
         s       = warp_sum(s);
-        if (lane == 0) smem[0] = s / static_cast<float>(kVisHidden);
+        if (lane == 0) s_mean = s / static_cast<float>(kVisHidden);
     }
     __syncthreads();
-    const float mean = smem[0];
+    const float mean = s_mean;
 
     float var = 0.0f;
     for (int i = 0; i < count; ++i) {
@@ -137,10 +139,10 @@ __global__ __launch_bounds__(256) void vision_layernorm_kernel(
     if (warp == 0) {
         float s = lane < 8 ? smem[lane] : 0.0f;
         s       = warp_sum(s);
-        if (lane == 0) smem[0] = rsqrtf(s / static_cast<float>(kVisHidden) + vision_dims::kVisionLayerNormEps);
+        if (lane == 0) s_inv_std = rsqrtf(s / static_cast<float>(kVisHidden) + vision_dims::kVisionLayerNormEps);
     }
     __syncthreads();
-    const float inv_std = smem[0];
+    const float inv_std = s_inv_std;
 
     int idx = 0;
 #pragma unroll
@@ -600,6 +602,12 @@ void VisionCublas::gemm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* w, __n
             cublas_check(cublasLtMatmulPreferenceSetAttribute(
                              pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)),
                          "pref ws");
+            const std::uint32_t red_mask =
+                CUBLASLT_REDUCTION_SCHEME_MASK & ~CUBLASLT_REDUCTION_SCHEME_INPLACE;
+            cublas_check(cublasLtMatmulPreferenceSetAttribute(
+                             pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask,
+                             sizeof(red_mask)),
+                         "pref reduction");
             cublasLtMatmulHeuristicResult_t res{};
             int found = 0;
             const cublasStatus_t st =
