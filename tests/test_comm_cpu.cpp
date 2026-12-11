@@ -136,13 +136,42 @@ void test_ring_slot_and_slab_math() {
     static_assert(offsetof(RingCmd, flags) == 16);
     static_assert(offsetof(RingCmd, byte_offset) == 20);
     static_assert(offsetof(RingCmd, trailer_slot) == 24);
-    static_assert(offsetof(RingCmd, pad) == 28);
+    static_assert(offsetof(RingCmd, pad0) == 28);
+    static_assert(offsetof(RingCmd, trailer_tag) == 32);
+    static_assert(offsetof(RingCmd, pad) == 40);
     static_assert(kRingFlagDualRail == (1u << 0));
     static_assert(kRingFlagSubStripe == (1u << 1));
     static_assert((kRingFlagDualRail & kRingFlagSubStripe) == 0u);
     static_assert(sizeof(SlotTrailer) == 64);
     static_assert(sizeof(DeviceSeqState) == 64);
     static_assert(sizeof(TopKPair) == 8);
+
+    // Packed trailer tag round-trip & mismatch detection (including B=16 T=3 vs T=4 cliff).
+    {
+        const std::uint64_t t_single = make_trailer_tag(42ull, 7680u, false);
+        const std::uint64_t t_dual   = make_trailer_tag(42ull, 10240u, true);
+        require(trailer_tag_seq(t_single) == 42ull, "trailer_tag_seq single");
+        require(trailer_tag_bytes(t_single) == 7680u, "trailer_tag_bytes single");
+        require(!trailer_tag_dual_rail(t_single), "trailer_tag_dual_rail single");
+        require(trailer_tag_seq(t_dual) == 42ull, "trailer_tag_seq dual");
+        require(trailer_tag_bytes(t_dual) == 10240u, "trailer_tag_bytes dual");
+        require(trailer_tag_dual_rail(t_dual), "trailer_tag_dual_rail dual");
+        require(t_single != t_dual, "same seq with mismatched bytes/rail yields distinct tags");
+        require(trailer_tag_seq(t_single) == trailer_tag_seq(t_dual),
+                "mismatched tags share seq for immediate mismatch trap");
+
+        const std::uint64_t max_seq = kTrailerSeqMask;
+        const std::uint64_t t_max   = make_trailer_tag(max_seq, static_cast<std::uint32_t>(kLargeSlotBytes), true);
+        require(trailer_tag_seq(t_max) == max_seq, "trailer_tag max seq");
+        require(trailer_tag_bytes(t_max) == kLargeSlotBytes, "trailer_tag max 16 MiB bytes");
+        require(trailer_tag_dual_rail(t_max), "trailer_tag max dual");
+
+        // Wrapped 38-bit seq == 0 must stay non-zero (bytes >= 1) so untouched 0-init slots never alias.
+        const std::uint64_t t_wrap = make_trailer_tag(1ull << (64u - kTrailerSeqShift), 16u, false);
+        require(t_wrap != 0ull, "wrapped trailer tag remains non-zero");
+        require(trailer_tag_seq(t_wrap) == 0ull, "wrapped trailer seq field");
+        require(trailer_tag_bytes(t_wrap) == 16u, "wrapped trailer bytes preserved");
+    }
 
     // Ring wraparound checks.
     require(ring_index(0) == 0, "ring_index(0)");

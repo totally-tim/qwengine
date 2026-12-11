@@ -45,9 +45,10 @@ inline constexpr std::uint32_t kRingFlagDualRail    = 1u << 0;
 inline constexpr std::uint32_t kRingFlagSubStripe   = 1u << 1;
 
 // 64-byte cache-line-aligned GPU -> proxy doorbell command.
-// GPU writes slot, bytes, flags (and byte_offset/trailer_slot when kRingFlagSubStripe is set),
-// then fence_system, then release-stores seq.
-// Proxy polls ring[expected_seq & kRingMask].seq with acquire semantics.
+// GPU writes slot, bytes, flags, trailer_tag (and byte_offset/trailer_slot when kRingFlagSubStripe
+// is set), then fence_system, then release-stores seq.
+// Proxy polls ring[expected_seq & kRingMask].seq with acquire semantics and RDMA-writes
+// trailer_tag into the peer's SlotTrailer::seq so both ranks verify exact seq + bytes + rail mode.
 struct alignas(64) RingCmd {
     std::uint64_t seq;
     std::uint32_t slot;
@@ -55,16 +56,52 @@ struct alignas(64) RingCmd {
     std::uint32_t flags;
     std::uint32_t byte_offset;   // used when (flags & kRingFlagSubStripe) != 0
     std::uint32_t trailer_slot;  // used when (flags & kRingFlagSubStripe) != 0
-    std::uint32_t pad[9];
+    std::uint32_t pad0;
+    std::uint64_t trailer_tag;   // make_trailer_tag(seq, bytes, use_dual_rail)
+    std::uint32_t pad[6];
 };
 static_assert(sizeof(RingCmd) == 64, "RingCmd must occupy exactly one 64-byte cache line");
 
 // 64-byte cache-line-aligned per-slot RDMA completion trailer written by remote NIC.
+// `seq` carries the packed 64-bit trailer_tag (38-bit seq | 1-bit dual_rail | 25-bit bytes).
 struct alignas(64) SlotTrailer {
     std::uint64_t seq;
     std::uint64_t pad[7];
 };
 static_assert(sizeof(SlotTrailer) == 64, "SlotTrailer must occupy exactly one 64-byte cache line");
+
+// Packed 64-bit RDMA trailer tag:
+//   bits [63:26] = low 38 bits of monotonic collective seq (~274B ops before wrap)
+//   bit  [25]    = 1 if dual-rail split is active for this collective
+//   bits [24:0]  = collective payload byte count (up to kLargeSlotBytes = 16 MiB)
+// Carried atomically in the existing 8-byte inline RDMA trailer so peer mismatches on payload
+// length or rail mode trap immediately instead of silently mixing rows or timing out after 60 s.
+inline constexpr std::uint32_t kTrailerBytesBits = 25u;
+inline constexpr std::uint32_t kTrailerDualBit   = 25u;
+inline constexpr std::uint32_t kTrailerSeqShift  = 26u;
+inline constexpr std::uint64_t kTrailerBytesMask = (1ull << kTrailerBytesBits) - 1ull;
+inline constexpr std::uint64_t kTrailerDualMask  = 1ull << kTrailerDualBit;
+inline constexpr std::uint64_t kTrailerSeqMask   = (1ull << (64u - kTrailerSeqShift)) - 1ull;
+
+QWENGINE_COMM_HD std::uint64_t make_trailer_tag(std::uint64_t seq,
+                                                std::uint32_t bytes,
+                                                bool use_dual_rail) noexcept {
+    return ((seq & kTrailerSeqMask) << kTrailerSeqShift) |
+           (use_dual_rail ? kTrailerDualMask : 0ull) |
+           (static_cast<std::uint64_t>(bytes) & kTrailerBytesMask);
+}
+
+QWENGINE_COMM_HD std::uint64_t trailer_tag_seq(std::uint64_t tag) noexcept {
+    return tag >> kTrailerSeqShift;
+}
+
+QWENGINE_COMM_HD std::uint32_t trailer_tag_bytes(std::uint64_t tag) noexcept {
+    return static_cast<std::uint32_t>(tag & kTrailerBytesMask);
+}
+
+QWENGINE_COMM_HD bool trailer_tag_dual_rail(std::uint64_t tag) noexcept {
+    return (tag & kTrailerDualMask) != 0ull;
+}
 
 // 64-byte cache-line-aligned monotonic device sequence counter.
 struct alignas(64) DeviceSeqState {

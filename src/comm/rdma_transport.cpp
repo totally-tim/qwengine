@@ -33,7 +33,7 @@ namespace qwengine::comm {
 namespace {
 
 constexpr std::uint32_t kHandshakeMagic   = 0x51575450u; // "QWTP"
-constexpr std::uint32_t kHandshakeVersion = 3u;
+constexpr std::uint32_t kHandshakeVersion = 4u;          // v4: packed 64-bit trailer_tag + TP=2 lockstep
 constexpr std::uint32_t kBarrierMagic     = 0x51574252u; // "QWBR"
 constexpr std::uint32_t kQpMaxSendWr      = 512u;
 constexpr std::uint32_t kQpMaxRecvWr      = 16u;
@@ -560,9 +560,9 @@ struct RdmaTransport::Impl {
         }
 
         const auto local_slab_base = reinterpret_cast<std::uintptr_t>(slab_host);
-        const std::size_t seq_off =
+        const std::size_t tag_off =
             layout.ring_offset + static_cast<std::size_t>(ring_idx) * sizeof(RingCmd) +
-            offsetof(RingCmd, seq);
+            offsetof(RingCmd, trailer_tag);
 
         ibv_sge sge_payload{};
         sge_payload.addr   = static_cast<std::uint64_t>(local_slab_base + src_off);
@@ -570,7 +570,7 @@ struct RdmaTransport::Impl {
         sge_payload.lkey   = rail.mr->lkey;
 
         ibv_sge sge_trailer{};
-        sge_trailer.addr   = static_cast<std::uint64_t>(local_slab_base + seq_off);
+        sge_trailer.addr   = static_cast<std::uint64_t>(local_slab_base + tag_off);
         sge_trailer.length = sizeof(std::uint64_t);
         sge_trailer.lkey   = rail.mr->lkey;
 
@@ -648,6 +648,14 @@ struct RdmaTransport::Impl {
                 const std::size_t trailer_a_off = layout.trailer_a_offset_for(t_slot);
                 const bool use_dual             = ((flags & kRingFlagDualRail) != 0u) &&
                                                   dual_rail_active;
+                const std::uint64_t expected_tag = make_trailer_tag(expected_seq, bytes, use_dual);
+                if (cmd->trailer_tag != expected_tag) {
+                    record_fatal("RingCmd trailer_tag mismatch seq=" +
+                                 std::to_string(expected_seq) + " got=" +
+                                 std::to_string(cmd->trailer_tag) + " expected=" +
+                                 std::to_string(expected_tag));
+                    return;
+                }
 
                 if (!use_dual) {
                     if (!post_rail_write(rail_a, tx_off, rx_off, bytes, trailer_a_off, idx)) {
